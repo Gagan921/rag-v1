@@ -1,53 +1,86 @@
 import os
-from pathlib import Path
+import time
 
+import requests
 import streamlit as st
 
-os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
-
-from app.generate import answer
-from app.ingest import ingest_pdf
-
-DATA_DIR = Path("data")
-DATA_DIR.mkdir(exist_ok=True)
+API_URL = os.getenv("API_URL", "http://localhost:8000")
 
 st.set_page_config(page_title="RAG V1", page_icon="📄", layout="wide")
-st.title("📄 Chat with your PDF")
+st.title("📄 Chat with your PDFs")
+
+
+def api(method, path, **kwargs):
+    kwargs.setdefault("timeout", 300)
+    r = requests.request(method, f"{API_URL}{path}", **kwargs)
+    r.raise_for_status()
+    return r.json()
+
+
+def show_sources(sources):
+    with st.expander("Sources"):
+        for i, s in enumerate(sources, start=1):
+            st.markdown(f"**[{i}] {s['filename']}, page {s['page']}** (score {s['score']:.2f})")
+            st.caption(s["text"][:400] + ("..." if len(s["text"]) > 400 else ""))
+
+
+# Fail early with a clear message if the backend is not running
+try:
+    api("GET", "/health", timeout=5)
+except requests.RequestException:
+    st.error(f"Cannot reach the API at {API_URL}. Start it with: uvicorn app.api:app --port 8000")
+    st.stop()
 
 if "messages" not in st.session_state:
     st.session_state.messages = []
-if "indexed" not in st.session_state:
-    st.session_state.indexed = []
 
-# ---------- Sidebar: upload + ingestion ----------
+# ---------- Sidebar: upload, live status, document list ----------
 with st.sidebar:
     st.header("1. Upload a PDF")
     uploaded = st.file_uploader("PDF file", type=["pdf"])
 
     if uploaded is not None and st.button("Process document", type="primary"):
-        save_path = DATA_DIR / uploaded.name
-        with st.status("Processing document...", expanded=True) as status:
-            st.write("Status: uploaded")
-            save_path.write_bytes(uploaded.getbuffer())
-            st.write("Status: parsing, chunking, embedding and indexing (this can take a minute)")
-            try:
-                n = ingest_pdf(str(save_path))
-            except Exception as e:  # noqa: BLE001
-                status.update(label="Failed", state="error")
-                st.error(f"Ingestion failed: {e}")
+        try:
+            doc = api("POST", "/documents",
+                      files={"file": (uploaded.name, uploaded.getvalue(), "application/pdf")})
+        except requests.HTTPError as e:
+            st.error(f"Upload failed: {e.response.text}")
+        else:
+            if doc.get("duplicate"):
+                st.info("This exact file is already indexed, so nothing was reprocessed.")
             else:
-                if n == 0:
-                    status.update(label="No text found", state="error")
-                    st.warning("No text found. This may be a scanned PDF.")
-                else:
-                    status.update(label=f"Ready: {n} chunks indexed", state="complete")
-                    st.session_state.indexed.append(uploaded.name)
+                with st.status("Processing document...", expanded=True) as box:
+                    seen, deadline = None, time.time() + 600
+                    while time.time() < deadline:
+                        doc = api("GET", f"/documents/{doc['id']}", timeout=15)
+                        if doc["status"] != seen:
+                            st.write(f"Status: {doc['status']}")
+                            seen = doc["status"]
+                        if doc["status"] in ("ready", "failed"):
+                            break
+                        time.sleep(2)
+                    if doc["status"] == "ready":
+                        box.update(label=f"Ready: {doc['chunk_count']} chunks indexed", state="complete")
+                    elif doc["status"] == "failed":
+                        box.update(label="Failed", state="error")
+                        st.error(doc.get("error") or "Unknown error")
+                    else:
+                        box.update(label="Still processing; check again shortly", state="running")
 
-    if st.session_state.indexed:
-        st.subheader("Indexed this session")
-        for name in st.session_state.indexed:
-            st.write(f"✅ {name}")
+    st.subheader("Documents")
+    try:
+        docs = api("GET", "/documents", timeout=15)
+    except requests.RequestException:
+        docs = []
+    icons = {"ready": "✅", "failed": "❌"}
+    for d in docs:
+        label = f"{icons.get(d['status'], '⏳')} {d['filename']} ({d['status']})"
+        st.write(label)
+        if d["status"] == "failed" and d.get("error"):
+            st.caption(d["error"])
 
+    if st.button("Refresh list"):
+        st.rerun()
     if st.button("Clear chat"):
         st.session_state.messages = []
         st.rerun()
@@ -59,10 +92,7 @@ for msg in st.session_state.messages:
     with st.chat_message(msg["role"]):
         st.markdown(msg["content"])
         if msg.get("sources"):
-            with st.expander("Sources"):
-                for i, s in enumerate(msg["sources"], start=1):
-                    st.markdown(f"**[{i}] {s['filename']}, page {s['page']}** (score {s['score']:.2f})")
-                    st.caption(s["text"][:400] + ("..." if len(s["text"]) > 400 else ""))
+            show_sources(msg["sources"])
 
 question = st.chat_input("Ask something about your documents")
 if question:
@@ -73,25 +103,12 @@ if question:
     with st.chat_message("assistant"):
         with st.spinner("Searching and thinking..."):
             try:
-                text, hits = answer(question)
-            except Exception as e:  # noqa: BLE001
-                text, hits = f"Something went wrong: {e}", []
+                result = api("POST", "/chat", json={"question": question})
+                text, sources = result["answer"], result["sources"]
+            except requests.RequestException as e:
+                text, sources = f"Something went wrong: {e}", []
         st.markdown(text)
-        sources = [
-            {
-                "filename": h.payload["filename"],
-                "page": h.payload["page"],
-                "score": h.score,
-                "text": h.payload["text"],
-            }
-            for h in hits
-        ]
         if sources:
-            with st.expander("Sources"):
-                for i, s in enumerate(sources, start=1):
-                    st.markdown(f"**[{i}] {s['filename']}, page {s['page']}** (score {s['score']:.2f})")
-                    st.caption(s["text"][:400] + ("..." if len(s["text"]) > 400 else ""))
+            show_sources(sources)
 
-    st.session_state.messages.append(
-        {"role": "assistant", "content": text, "sources": sources}
-    )
+    st.session_state.messages.append({"role": "assistant", "content": text, "sources": sources})

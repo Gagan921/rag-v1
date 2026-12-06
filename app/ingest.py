@@ -113,9 +113,11 @@ def delete_doc(doc_id: str):
     )
 
 
-def ingest_pdf(path: str) -> int:
+def ingest_pdf(path: str, on_status=None) -> int:
+    status = on_status or (lambda s: None)
     pdf_path = Path(path)
     doc_id = file_hash(pdf_path)
+    status("parsing")
     doc = pymupdf.open(pdf_path)
 
     # Pass 1: read blocks and tables per page
@@ -153,6 +155,7 @@ def ingest_pdf(path: str) -> int:
         return (b["n_lines"] <= 2 and len(b["text"]) <= 100
                 and (b["size"] >= body * 1.12 or (b["bold"] and b["size"] >= body * 0.95)))
 
+    status("chunking")
     # Pass 2: section-aware chunks, heading carried across pages
     stack, headings_seen = [], []
     records, n_tables = [], 0
@@ -200,6 +203,7 @@ def ingest_pdf(path: str) -> int:
         if r["section"]:
             r["text"] = f"[Section: {r['section']}] {r['text']}"
 
+    status("indexing")
     vectors = get_model().encode(
         [r["text"] for r in records], normalize_embeddings=True,
         batch_size=32, show_progress_bar=True,

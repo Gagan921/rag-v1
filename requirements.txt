@@ -4,3 +4,10 @@ qdrant-client
 sentence-transformers
 python-dotenv
 requests
+pdfplumber
+rank-bm25
+fastapi
+uvicorn[standard]
+sqlalchemy
+psycopg[binary]
+python-multipart
