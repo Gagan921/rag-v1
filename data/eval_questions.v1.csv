@@ -1,0 +1,24 @@
+question,expected_pages,type,expected_keywords
+What is MCP?,2,answerable,open-source|open source
+Why does MCP matter for developers?,2,answerable,integration
+Who benefits from MCP and how?,2|3,answerable,developers;users
+What are the three parts of the MCP architecture?,3,answerable,host;client;server
+How many MCP clients does a host create for the servers it connects to?,3,answerable,each|own|dedicated
+What message format does the data layer use?,4,answerable,json-rpc|json rpc
+Which transport is meant for local communication on the same machine?,4,answerable,stdio
+Which HTTP transport should new remote servers use instead of legacy SSE?,4|8,answerable,streamable http
+How does a client discover the tools available on a server?,4,answerable,tools/list
+Who controls tools versus prompts?,4|5,answerable,model;user
+What is the difference between a direct resource and a resource template?,5,answerable,uri;parameter|template
+What is the memory trick for tools and resources and prompts?,5|8,answerable,do;know;guide
+What are the two elicitation modes and when is each used?,6,answerable,form;url
+Why must passwords not be collected in form mode?,6,answerable,secret|password|credential|sensitive
+Which client features are deprecated and what replaces sampling?,6,answerable,roots;sampling
+Are roots a security boundary?,6,answerable,operating|sandbox|permission|guidance
+How long is the minimum deprecation window?,6,answerable,twelve|12
+Is a client required to call server/discover before every request?,7,answerable,not
+What happens when the tool list changes on the server?,7,answerable,list_changed|tools/list
+What is the capital of Australia?,,unanswerable,
+How do I deploy an MCP server on AWS Lambda?,,unanswerable,
+How much does a Claude Pro subscription cost?,,unanswerable,
+How many GitHub stars does the MCP repository have?,,unanswerable,

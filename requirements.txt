@@ -1,0 +1,6 @@
+streamlit
+pymupdf
+qdrant-client
+sentence-transformers
+python-dotenv
+requests
