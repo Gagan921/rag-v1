@@ -1,8 +1,32 @@
 # RAG V1 — Chat with Your PDFs
 
-A local Retrieval-Augmented Generation (RAG) application for asking questions about PDF documents. Upload a PDF through the Streamlit interface, let the API parse and index it, then ask questions and receive answers grounded in retrieved passages with source-page citations.
+## Project description
 
-The project focuses on measurable retrieval quality and practical ingestion details: table-aware extraction, section-aware chunking, hybrid dense/keyword retrieval, duplicate detection, and answer-evaluation scripts.
+RAG V1 is a document question-answering system that turns static PDFs into searchable, conversational knowledge sources. Instead of sending an entire document to an LLM or relying on a plain vector search, the application builds a retrieval pipeline that extracts document structure, indexes meaningful passages, combines semantic and keyword matching, and supplies the most relevant evidence to a locally running language model.
+
+A user uploads a PDF through the Streamlit interface. The FastAPI service validates the file, tracks its processing lifecycle, and runs the ingestion pipeline. The pipeline extracts paragraphs and tables, identifies headings and sections, removes repeated page headers and footers, and splits the content into chunks. Each chunk is embedded and stored in Qdrant, while PostgreSQL keeps document-level metadata and processing status.
+
+When a question is submitted, the system retrieves candidate passages through both dense vector search and BM25 keyword search. It fuses the rankings with weighted Reciprocal Rank Fusion (RRF), applies a relevance threshold, and passes the selected passages to Ollama for answer generation. Responses include references to the source passages so users can trace an answer back to its document and page. When the retrieved evidence is not strong enough, the system returns a consistent fallback instead of intentionally guessing.
+
+The goal of this project is to explore the engineering challenges behind a useful RAG system—not just connect an LLM to a vector database. It emphasizes document-aware ingestion, retrieval quality, grounded generation, evaluation, and the trade-offs involved in building a reliable local-first AI application.
+
+**In short:** upload a PDF → parse and structure its content → index it → ask natural-language questions → get evidence-backed answers with page-level sources.
+
+## What this project demonstrates
+
+- Building an end-to-end RAG workflow with a separate API and user interface.
+- Designing PDF ingestion that preserves useful structure, including headings and tables.
+- Combining semantic retrieval with lexical search to improve candidate discovery.
+- Using rank fusion and relevance thresholds to control what context reaches the LLM.
+- Grounding generated responses in retrieved passages and exposing source information.
+- Evaluating retrieval and answer behavior with answerable and unanswerable test questions.
+- Running embeddings, vector search, and LLM inference locally rather than depending on a hosted model API.
+
+## Key engineering focus
+
+The central design decision is to treat retrieval as a first-class part of the application. A fluent LLM response is not necessarily a correct one; answer quality depends heavily on whether the right passages are extracted, indexed, retrieved, and passed into the context. RAG V1 therefore includes separate retrieval experiments, structured chunk metadata, hybrid search, and explicit handling for questions that the indexed documents cannot answer.
+
+
 
 ## Features
 
