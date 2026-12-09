@@ -2,11 +2,11 @@ import hashlib
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import BackgroundTasks, FastAPI, File, HTTPException, UploadFile
+from fastapi import FastAPI, File, HTTPException, UploadFile
 from pydantic import BaseModel
 from sqlalchemy import select
 
-from app.db import Document, SessionLocal, init_db
+from app.db import Document, Job, SessionLocal, init_db, now
 
 UPLOAD_DIR = Path("data/uploads")
 MAX_BYTES = 50 * 1024 * 1024
@@ -22,32 +22,20 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="RAG API", lifespan=lifespan)
 
 
-def doc_to_dict(d: Document):
-    return {
+def latest_job(s, doc_id):
+    return s.scalars(
+        select(Job).where(Job.document_id == doc_id).order_by(Job.created_at.desc())
+    ).first()
+
+
+def doc_to_dict(d: Document, job: Job | None = None):
+    out = {
         "id": d.id, "filename": d.filename, "status": d.status, "error": d.error,
         "chunk_count": d.chunk_count, "created_at": d.created_at, "updated_at": d.updated_at,
     }
-
-
-def set_status(doc_id: str, status: str, **fields):
-    with SessionLocal() as s:
-        d = s.get(Document, doc_id)
-        d.status = status
-        for k, v in fields.items():
-            setattr(d, k, v)
-        s.commit()
-
-
-def run_ingestion(doc_id: str, path: str):
-    from app.ingest import ingest_pdf  # imported lazily: it loads the embedding model
-    try:
-        n = ingest_pdf(path, on_status=lambda st: set_status(doc_id, st))
-        if n == 0:
-            set_status(doc_id, "failed", error="No text found (scanned PDF?)")
-        else:
-            set_status(doc_id, "ready", chunk_count=n, error=None)
-    except Exception as e:  # noqa: BLE001
-        set_status(doc_id, "failed", error=str(e)[:500])
+    if job:
+        out.update(job_status=job.status, attempt=job.attempt, max_attempts=job.max_attempts)
+    return out
 
 
 @app.get("/health")
@@ -56,7 +44,7 @@ def health():
 
 
 @app.post("/documents", status_code=202)
-def upload_document(background: BackgroundTasks, file: UploadFile = File(...)):
+def upload_document(file: UploadFile = File(...)):
     if not (file.filename or "").lower().endswith(".pdf"):
         raise HTTPException(400, "Only PDF files are supported")
     data = file.file.read(MAX_BYTES + 1)
@@ -68,10 +56,10 @@ def upload_document(background: BackgroundTasks, file: UploadFile = File(...)):
     content_hash = hashlib.sha256(data).hexdigest()[:16]
     with SessionLocal() as s:
         existing = s.scalars(
-            select(Document).where(Document.content_hash == content_hash, Document.status == "ready")
+            select(Document).where(Document.content_hash == content_hash, Document.status != "failed")
         ).first()
-        if existing:  # same bytes already indexed: skip parsing and embedding
-            return {**doc_to_dict(existing), "duplicate": True}
+        if existing:  # same bytes already indexed or in progress: do no new work
+            return {**doc_to_dict(existing, latest_job(s, existing.id)), "duplicate": True}
 
         folder = UPLOAD_DIR / content_hash
         folder.mkdir(parents=True, exist_ok=True)
@@ -79,20 +67,21 @@ def upload_document(background: BackgroundTasks, file: UploadFile = File(...)):
         path = folder / safe_name
         path.write_bytes(data)
 
-        doc = Document(filename=safe_name, content_hash=content_hash, storage_path=str(path))
+        doc = Document(filename=safe_name, content_hash=content_hash,
+                       storage_path=str(path), status="queued")
         s.add(doc)
+        s.flush()
+        job = Job(document_id=doc.id)   # document and job are saved in one transaction
+        s.add(job)
         s.commit()
-        result = {**doc_to_dict(doc), "duplicate": False}
-
-    background.add_task(run_ingestion, result["id"], str(path))
-    return result
+        return {**doc_to_dict(doc, job), "duplicate": False}
 
 
 @app.get("/documents")
 def list_documents():
     with SessionLocal() as s:
         docs = s.scalars(select(Document).order_by(Document.created_at.desc())).all()
-        return [doc_to_dict(d) for d in docs]
+        return [doc_to_dict(d, latest_job(s, d.id)) for d in docs]
 
 
 @app.get("/documents/{doc_id}")
@@ -101,7 +90,27 @@ def get_document(doc_id: str):
         d = s.get(Document, doc_id)
         if not d:
             raise HTTPException(404, "Document not found")
-        return doc_to_dict(d)
+        return doc_to_dict(d, latest_job(s, doc_id))
+
+
+@app.post("/documents/{doc_id}/retry", status_code=202)
+def retry_document(doc_id: str):
+    with SessionLocal() as s:
+        d = s.get(Document, doc_id)
+        if not d:
+            raise HTTPException(404, "Document not found")
+        if d.status != "failed":
+            raise HTTPException(409, "Only failed documents can be retried")
+        job = latest_job(s, doc_id)
+        if job is None:
+            job = Job(document_id=d.id)
+            s.add(job)
+        else:
+            job.status, job.attempt, job.run_after = "queued", 0, now()
+            job.locked_at, job.last_error = None, None
+        d.status, d.error = "queued", None
+        s.commit()
+        return doc_to_dict(d, job)
 
 
 class ChatRequest(BaseModel):
