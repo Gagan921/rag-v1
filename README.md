@@ -1,313 +1,172 @@
-# RAG V1 — Chat with Your PDFs
+# RAG V1: multi-tenant "chat with your PDFs"
 
-## Project description
+A retrieval-augmented generation app built step by step as a hands-on version of a "productionizing a multimodal RAG application" design assignment. Upload PDFs, ask questions, and get answers that cite their source pages. Everything runs locally with free tools.
 
-RAG V1 is a document question-answering system that turns static PDFs into searchable, conversational knowledge sources. Instead of sending an entire document to an LLM or relying on a plain vector search, the application builds a retrieval pipeline that extracts document structure, indexes meaningful passages, combines semantic and keyword matching, and supplies the most relevant evidence to a locally running language model.
+This is a learning project. It demonstrates production patterns (service split, durable async ingestion, tenant isolation, measured retrieval quality), but it is not hardened for real deployment.
 
-A user uploads a PDF through the Streamlit interface. The FastAPI service validates the file, tracks its processing lifecycle, and runs the ingestion pipeline. The pipeline extracts paragraphs and tables, identifies headings and sections, removes repeated page headers and footers, and splits the content into chunks. Each chunk is embedded and stored in Qdrant, while PostgreSQL keeps document-level metadata and processing status.
+<!-- ![App screenshot](docs/screenshot.png) -->
 
-When a question is submitted, the system retrieves candidate passages through both dense vector search and BM25 keyword search. It fuses the rankings with weighted Reciprocal Rank Fusion (RRF), applies a relevance threshold, and passes the selected passages to Ollama for answer generation. Responses include references to the source passages so users can trace an answer back to its document and page. When the retrieved evidence is not strong enough, the system returns a consistent fallback instead of intentionally guessing.
+## Highlights
 
-The goal of this project is to explore the engineering challenges behind a useful RAG system—not just connect an LLM to a vector database. It emphasizes document-aware ingestion, retrieval quality, grounded generation, evaluation, and the trade-offs involved in building a reliable local-first AI application.
-
-**In short:** upload a PDF → parse and structure its content → index it → ask natural-language questions → get evidence-backed answers with page-level sources.
-
-## What this project demonstrates
-
-- Building an end-to-end RAG workflow with a separate API and user interface.
-- Designing PDF ingestion that preserves useful structure, including headings and tables.
-- Combining semantic retrieval with lexical search to improve candidate discovery.
-- Using rank fusion and relevance thresholds to control what context reaches the LLM.
-- Grounding generated responses in retrieved passages and exposing source information.
-- Evaluating retrieval and answer behavior with answerable and unanswerable test questions.
-- Running embeddings, vector search, and LLM inference locally rather than depending on a hosted model API.
-
-## Key engineering focus
-
-The central design decision is to treat retrieval as a first-class part of the application. A fluent LLM response is not necessarily a correct one; answer quality depends heavily on whether the right passages are extracted, indexed, retrieved, and passed into the context. RAG V1 therefore includes separate retrieval experiments, structured chunk metadata, hybrid search, and explicit handling for questions that the indexed documents cannot answer.
-
-
-
-## Features
-
-- **PDF upload and document tracking:** Upload PDFs through the UI. The API validates file type and size (50 MB maximum), stores uploads under a content-hash directory, and exposes document status and errors.
-- **Background ingestion:** FastAPI schedules ingestion as a background task and reports progress through uploaded → parsing → chunking → indexing → ready (or failed). This uses in-process FastAPI BackgroundTasks, not a durable job queue.
-- **Table-aware extraction:** PyMuPDF extracts page text and pdfplumber detects tables. Table rows are represented as readable Column: value pairs with headers repeated in each table chunk.
-- **Section-aware chunking:** Headings are inferred from font size/boldness; section paths are prepended to chunks to preserve document context.
-- **Repeated header/footer filtering:** Repeated text blocks are removed before chunking.
-- **Hybrid retrieval:** Dense vector search with BGE embeddings is combined with BM25 keyword search using weighted Reciprocal Rank Fusion (RRF).
-- **Grounded answers:** Ollama generates answers from retrieved sources and is instructed to cite them as [1], [2], etc. If the retrieved evidence is insufficient, the app returns: I could not find this in the document.
-- **Duplicate upload detection:** A SHA-256 content hash identifies an already-indexed file and avoids reprocessing it.
-- **Evaluation scripts:** Separate scripts measure retrieval behavior and end-to-end answer/citation/refusal behavior.
+- **Measured, not guessed.** A retrieval eval and an answer eval (with held-out questions) were used to accept or reject every change. The small reranker I tried made recall worse, so it is off by default.
+- **Table-aware, section-aware ingestion.** Tables become `Column: value` rows with their header, repeated headers and footers are removed, and every chunk is prefixed with its section path.
+- **Hybrid retrieval.** Dense vectors plus BM25 (stopwords removed), fused with weighted Reciprocal Rank Fusion.
+- **Grounded answers with citations.** The model answers only from numbered sources and must refuse when they do not contain the answer.
+- **Durable async ingestion.** Uploads return immediately. A separate worker processes jobs from a PostgreSQL queue with retries, exponential backoff, crash recovery and a manual retry endpoint.
+- **Tenant isolation inside the query.** Every vector search carries a server-built filter on `tenant_id` and `acl_principals`. An automated test checks cross-tenant and cross-user access.
 
 ## Architecture
 
-~~~text
-                         ┌──────────────────────┐
-                         │  Streamlit UI        │
-                         │  Upload + Chat       │
-                         └──────────┬───────────┘
-                                    │ HTTP
-                         ┌──────────▼───────────┐
-                         │  FastAPI             │
-                         │  /documents, /chat   │
-                         └──────┬─────────┬─────┘
-                                │         │
-                     metadata   │         │ ingestion / retrieval
-                                ▼         ▼
-                         ┌──────────┐  ┌────────────────────────┐
-                         │PostgreSQL│  │ PDF parsing + chunking  │
-                         │documents │  └────────────┬───────────┘
-                         └──────────┘               │ embeddings
-                                                    ▼
-                                             ┌──────────────┐
-                                             │    Qdrant    │
-                                             │ vector store │
-                                             └──────┬───────┘
-                                                    │
- Question ──► BGE dense search + BM25 ──► RRF fusion ──► top sources
-                                                    │
-                                                    ▼
-                                             ┌──────────────┐
-                                             │ Ollama       │
-                                             │ qwen3.5:4b   │
-                                             └──────┬───────┘
-                                                    ▼
-                                          Answer + page citations
-~~~
+```mermaid
+flowchart LR
+    UI[Streamlit UI] -->|JWT| API[FastAPI]
+    API --> PG[(PostgreSQL<br/>users, documents, jobs)]
+    API --> FS[(Local file storage)]
+    API -->|scoped search| RET[Hybrid retrieval]
+    RET --> QD[(Qdrant<br/>vectors + payload filters)]
+    RET --> LLM[Ollama LLM]
+    PG -->|claim job| W[Worker]
+    W --> FS
+    W -->|parse, chunk, embed| QD
+    W -->|status updates| PG
+```
 
-### Retrieval and generation flow
-
-1. **Ingestion:** Validate the PDF, extract text and tables, remove repeated page furniture, detect headings, and create text/table chunks.
-2. **Embedding and indexing:** Encode chunks with BAAI/bge-small-en-v1.5 (384 dimensions) and store vectors plus document/page metadata in Qdrant.
-3. **Retrieval:** Run dense vector search and BM25 keyword search, then combine their rankings using weighted RRF. The default sparse weight is 0.25 and can be changed with SPARSE_W.
-4. **Grounding:** Keep up to five fused results whose dense similarity score is at least 0.5.
-5. **Generation:** Send only those numbered sources and the question to Ollama. The prompt requires inline source references and a fixed refusal response when evidence is missing.
-
-The optional TinyBERT cross-encoder reranker is available for experiments, but it is not used by the chat answer path.
-
-## Tech stack
-
-| Area | Technology |
+| Component | Responsibility |
 |---|---|
-| Language | Python |
-| UI | Streamlit |
-| API | FastAPI, Uvicorn, Pydantic |
-| PDF parsing | PyMuPDF, pdfplumber |
-| Embeddings | Sentence Transformers — BAAI/bge-small-en-v1.5 |
-| Vector database | Qdrant |
-| Keyword retrieval | BM25 via rank-bm25 |
-| Rank fusion | Weighted Reciprocal Rank Fusion (RRF) |
-| Optional reranker | Sentence Transformers CrossEncoder — TinyBERT |
-| LLM runtime | Ollama — qwen3.5:4b |
-| Metadata database | PostgreSQL via SQLAlchemy and psycopg |
+| Streamlit UI | Login, upload, live processing status, chat with sources. Talks only to the API. |
+| FastAPI | Authentication, document and job records, scoped chat endpoint. Does no heavy processing. |
+| Worker | Claims jobs (`SELECT ... FOR UPDATE SKIP LOCKED`), parses PDFs, embeds, indexes, retries on failure. Run several for more throughput. |
+| PostgreSQL | Tenants, users, documents, ingestion jobs. Also serves as the job queue. |
+| Qdrant | Vector search. Each chunk carries `tenant_id`, `owner_id`, `visibility`, `acl_principals`, page and section. |
+| Ollama | Local LLM (`qwen3.5:4b`) that writes the cited answer. |
 
-## Project structure
+Ingestion flow: `uploaded -> queued -> parsing -> chunking -> indexing -> ready` (or `failed` after retries).
 
-~~~text
-.
-├── app/
-│   ├── api.py             # FastAPI endpoints and background ingestion
-│   ├── config.py          # Qdrant client and embedding model configuration
-│   ├── db.py              # SQLAlchemy document model and PostgreSQL setup
-│   ├── generate.py        # Retrieval, prompt construction, Ollama generation
-│   ├── hybrid.py          # BM25 + dense retrieval and RRF fusion
-│   ├── ingest.py          # PDF parsing, table extraction, chunking, indexing
-│   ├── rerank.py          # Optional cross-encoder reranker
-│   ├── retrievers.py      # Retriever modes used by evaluation
-│   └── search.py          # Dense vector search
-├── data/
-│   └── eval_questions.csv # Answerable and unanswerable evaluation questions
-├── eval_answers.py        # End-to-end answer, citation, and refusal evaluation
-├── eval_retrieval.py      # Retrieval metrics and refusal-cutoff evaluation
-├── smoke_test.py          # Checks Sentence Transformers + Qdrant connectivity
-├── streamlit_app.py       # Upload, document status, and chat UI
-└── requirements.txt
-~~~
+## Quick start (macOS)
 
-Runtime data is created locally:
-- Uploaded PDFs: data/uploads/
-- Evaluation output: eval_results/
+Requirements: Python 3.12, Docker Desktop, and the [Ollama](https://ollama.com/download) app.
 
-These paths are excluded from version control by .gitignore.
-
-## Prerequisites
-
-- Python 3.12
-- Docker
-- Ollama
-- Enough memory and disk space for the embedding model and local LLM
-
-The examples below use Docker containers for Qdrant and PostgreSQL. Keep both containers running while using the application.
-
-## Setup
-
-### 1. Clone and install dependencies
-
-~~~bash
-git clone https://github.com/Gagan921/rag-v1.git
-cd rag-v1
-
-python3.12 -m venv .venv
-source .venv/bin/activate
-
-pip install --upgrade pip
+```bash
+git clone https://github.com/Gagan921/rag-v1.git && cd rag-v1
+python3.12 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
-~~~
 
-### 2. Start Qdrant
+docker compose up -d          # Qdrant + PostgreSQL
+ollama pull qwen3.5:4b        # about 4 GB
+```
 
-~~~bash
-docker run -d \
-  --name rag-qdrant \
-  -p 6333:6333 \
-  -v qdrant_data:/qdrant/storage \
-  qdrant/qdrant
-~~~
+Then start three processes, each in its own terminal (activate the venv in each and run `export TOKENIZERS_PARALLELISM=false`):
 
-Qdrant is available at http://localhost:6333.
+```bash
+uvicorn app.api:app --port 8000                              # API
+python -m app.worker                                         # ingestion worker
+streamlit run streamlit_app.py --server.fileWatcherType none # UI at http://localhost:8501
+```
 
-### 3. Start PostgreSQL
+Open http://localhost:8501, sign up with an organization name, upload a PDF, wait for **Ready**, and ask questions.
 
-The default connection string in app/db.py is:
+Notes from running this on an 8 GB Apple Silicon Mac:
 
-~~~text
-postgresql+psycopg://rag:ragdev@localhost:5432/rag
-~~~
+- Embeddings run on CPU (`device="cpu"`) because the Apple GPU backend crashed PyTorch in testing.
+- Do not install `pymupdf-layout` or `pymupdf4llm`. Their neural layout detector crashed PyMuPDF's `find_tables` with a segmentation fault, so tables are detected with pdfplumber instead.
+- An answer takes roughly 10 to 15 seconds with a 4B model on CPU.
 
-Start a local database with matching credentials:
+## Security model
 
-~~~bash
-docker run -d \
-  --name rag-postgres \
-  -e POSTGRES_USER=rag \
-  -e POSTGRES_PASSWORD=ragdev \
-  -e POSTGRES_DB=rag \
-  -p 5432:5432 \
-  -v rag_postgres_data:/var/lib/postgresql/data \
-  postgres:16
-~~~
+- Passwords are hashed with scrypt. Sessions use signed JWTs, and the database decides the user's tenant and role on every request.
+- Each document is `private` (only its owner) or `tenant` (everyone in the organization).
+- Every chunk is stamped with its access list at ingestion. Every search and every BM25 index build is filtered by `tenant_id` and the caller's principals. A search without a valid scope raises an error instead of searching everything.
+- Chunk IDs derive from the document ID, never the file hash, so two tenants uploading the same PDF cannot overwrite each other's chunks.
+- Documents another user cannot see return 404, not 403.
 
-To use another database, set DATABASE_URL before starting the API.
+Run the isolation test with the API and worker running. It creates two organizations and three users, then checks retrieval and API access:
 
-### 4. Start Ollama and download the model
+```bash
+python test_isolation.py   # expected to end with: ALL ISOLATION CHECKS PASSED
+```
 
-Install and start [Ollama](https://ollama.com/download), then run:
-
-~~~bash
-ollama pull qwen3.5:4b
-~~~
-
-The generation code expects Ollama at http://localhost:11434.
-
-### 5. Start the API
-
-In one terminal, with the virtual environment activated:
-
-~~~bash
-uvicorn app.api:app --host 0.0.0.0 --port 8000
-~~~
-
-The API initializes the PostgreSQL schema and creates the upload directory on startup. Health check:
-
-~~~bash
-curl http://localhost:8000/health
-~~~
-
-### 6. Start the Streamlit UI
-
-In a second terminal:
-
-~~~bash
-source .venv/bin/activate
-streamlit run streamlit_app.py
-~~~
-
-Open the local URL printed by Streamlit (usually http://localhost:8501). The UI uses API_URL, which defaults to http://localhost:8000; set it if your API runs elsewhere.
-
-## Using the application
-
-1. Open the Streamlit app.
-2. In the sidebar, choose a PDF and click **Process document**.
-3. Watch the document status until it becomes **ready**. Failed processing displays the error returned by the API.
-4. Ask a question in the chat input.
-5. Expand **Sources** under an answer to inspect the filename, page number, retrieval score, and supporting text.
-
-Uploading the exact same PDF again after it has reached the ready state returns the existing document instead of re-indexing it.
-
-## API endpoints
-
-| Method | Endpoint | Description |
-|---|---|---|
-| GET | /health | API health check |
-| POST | /documents | Upload and enqueue a PDF for background ingestion |
-| GET | /documents | List documents and their processing states |
-| GET | /documents/{doc_id} | Get one document's status and metadata |
-| POST | /chat | Ask a question and return an answer with source passages |
-
-Example chat request:
-
-~~~bash
-curl -X POST http://localhost:8000/chat \
-  -H "Content-Type: application/json" \
-  -d '{"question":"What does the document say about transport?"}'
-~~~
+Not covered: workspaces and per-user sharing, document deletion, audit logs, rate limiting, email verification, password reset, PostgreSQL row-level security. Secrets default to development values, so set `JWT_SECRET` and a real database password for anything beyond local use.
 
 ## Evaluation
 
-The evaluation dataset is data/eval_questions.csv. Each row contains a question, expected page(s), a type (answerable or unanswerable), and expected answer keywords.
+`data/eval_questions.csv` holds the questions, with expected pages, expected keywords and a type (`answerable` or `unanswerable`).
 
-### Retrieval evaluation
+```bash
+export EVAL_EMAIL=you@example.com     # a user who has uploaded the test document
 
-eval_retrieval.py supports four modes:
+MODE=hybrid python eval_retrieval.py my_run   # retrieval: recall@k, MRR (MODE: dense, rerank, hybrid, hybrid_rerank)
+python eval_answers.py my_run                 # full pipeline: correctness, citations, refusals
+SPARSE_W=0.5 python eval_answers.py my_run    # try another sparse weight (0 = dense order)
+```
 
-- dense — dense vector search
-- rerank — dense search followed by the cross-encoder
-- hybrid — dense + BM25 with RRF (default)
-- hybrid_rerank — hybrid retrieval followed by the cross-encoder
+Results are saved as JSON in `eval_results/`.
 
-Run a retrieval experiment:
+### Results
 
-~~~bash
-MODE=hybrid python eval_retrieval.py hybrid-baseline
-MODE=dense python eval_retrieval.py dense-baseline
-MODE=rerank python eval_retrieval.py dense-rerank
-MODE=hybrid_rerank python eval_retrieval.py hybrid-rerank
-~~~
+Test document: an 8-page protocol guide. Final question set: 33 questions (27 answerable, 6 unanswerable), 10 of them written after tuning and never used to tune anything.
 
-The script reports recall@1, recall@3, recall@5, MRR, refusal rate, and average search latency.
+| Run | recall@1 | recall@3 | MRR | Answer / citation correctness |
+|---|---|---|---|---|
+| V1 baseline (flat chunks, dense) | 0.737 | 1.0 | 0.868 | 0.895 / 0.947 |
+| + small reranker (TinyBERT) | 0.842 | 0.895 | 0.882 | rejected |
+| + hybrid search, original chunks | 0.895 | 0.947 | 0.934 | 0.947 / 0.947 |
+| New chunking, dense only | 0.895 | 1.0 | 0.939 | 1.0 / 1.0 |
+| New chunking + hybrid, tenant-scoped (current) | 0.889 | 1.0 | 0.938 | 1.0 / 1.0 |
 
-### Answer evaluation
+Refusal accuracy of the full pipeline is 6 of 6 on the unanswerable questions.
 
-eval_answers.py runs the current answer-generation pipeline and checks answer keywords, whether citations point to expected pages, and refusal behavior:
+### What the experiments showed
 
-~~~bash
-python eval_answers.py hybrid-baseline
-~~~
+- The small reranker lost a correct page, so it stays off. A stronger reranker is future work.
+- Hybrid search helped on the original messy chunks. After the chunking fixes, dense and hybrid tie on this small document. Hybrid stays because exact-term matching matters on real documents (IDs, error codes) and it adds almost no latency.
+- The largest gains came from ingestion quality: tables as structured rows, repeated headers removed, section labels on every chunk. The last failing question was fixed by labeling table chunks with their section and removing stopwords from BM25.
+- A similarity-score cutoff alone rejected only 2 of 6 unanswerable questions, because on-topic but unanswerable questions score as high as real matches. Refusals work because the prompt requires them, and the answer eval confirms it.
 
-Results are written as timestamped JSON files under eval_results/. The answer evaluation currently uses the answer pipeline in app.generate (hybrid retrieval); setting MODE does not switch its retriever.
+## Project layout
 
-## Current limitations
+```
+app/
+  api.py         FastAPI: auth, documents, retry, scoped chat
+  worker.py      Job queue worker with retries and crash recovery
+  db.py          SQLAlchemy models: tenants, users, documents, ingestion_jobs
+  security.py    Password hashing, JWT, the mandatory Qdrant access filter
+  ingest.py      PDF -> text and table chunks -> embeddings -> Qdrant
+  search.py      Scoped dense search
+  hybrid.py      Scoped BM25 + dense fusion (RRF)
+  rerank.py      Optional cross-encoder reranker (off by default)
+  retrievers.py  Retriever modes used by the evals
+  generate.py    Retrieval + Ollama answer generation
+  config.py      Qdrant client, embedding model, constants
+streamlit_app.py     Login, upload, status, chat
+eval_retrieval.py    Retrieval metrics
+eval_answers.py      Answer metrics
+test_isolation.py    Cross-tenant isolation test
+data/eval_questions.csv
+docker-compose.yml
+```
 
-- **Text-based PDFs only:** Scanned/image-only PDFs are not OCR-processed, and images are not indexed.
-- **Local, single-user application:** Authentication, authorization, and tenant isolation are not implemented.
-- **Background task durability:** Ingestion uses FastAPI's in-process BackgroundTasks; jobs are not persisted in a separate queue and may be interrupted if the API process stops.
-- **Local service configuration:** Qdrant and Ollama URLs are currently configured in code. PostgreSQL can be overridden with DATABASE_URL.
-- **Evaluation scope:** The checked-in evaluation set is small and based on one sample MCP guide. Answer correctness is keyword-based rather than judged by an LLM or human reviewer.
-- **No production deployment configuration:** There is no container orchestration, production secrets setup, or deployment pipeline included yet.
+## Configuration
 
-## Roadmap
+| Variable | Default | Purpose |
+|---|---|---|
+| `DATABASE_URL` | local Postgres from `docker-compose.yml` | Database connection |
+| `JWT_SECRET` | dev-only value | Token signing key. Always change it outside local use. |
+| `API_URL` | `http://localhost:8000` | Where Streamlit finds the API |
+| `SPARSE_W` | `0.25` | Weight of BM25 in fusion |
+| `BACKOFF_BASE_S` | `20` | Worker retry delays: 20s, 40s, 80s |
+| `WORKER_POLL_S` | `2` | How often the worker checks for jobs |
+| `EVAL_EMAIL` | none | User the eval scripts run as |
 
-Potential next steps:
+## Limitations
 
-1. Move ingestion to a durable job queue with worker processes, retries, and recoverable job state.
-2. Add authentication, user ownership, and document-level authorization.
-3. Add tenant-aware filters to every vector query and tests for cross-tenant isolation.
-4. Add OCR and image understanding for scanned and visual PDFs.
-5. Add document deletion, re-indexing/version management, and storage lifecycle handling.
-6. Add observability for ingestion, retrieval, latency, and model usage.
-7. Expand the evaluation corpus and add stronger answer-quality evaluation.
+- One short document in the eval set, so recall@5 is easy to reach. The results show the pipeline works, not that it scales.
+- Answer correctness uses a keyword check, not an LLM judge or human review.
+- Scanned PDFs (no text layer) are not supported, and images are not indexed yet.
+- Files live on local disk, and the job queue is PostgreSQL. A larger deployment would use object storage and a dedicated queue.
 
----
+## Possible next steps
 
-Built as an iterative RAG engineering project, with emphasis on retrieval quality, source-grounded answers, and a clear path from a local prototype toward a production-ready service.
+- Request logging with latency, token counts and retrieved chunks, plus an audit log
+- Document deletion and changing visibility after upload
+- Image understanding with vision captions
+- Unit tests and CI
