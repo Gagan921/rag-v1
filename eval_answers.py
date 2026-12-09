@@ -6,7 +6,12 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+import os
+
 from app.generate import answer
+from app.security import scope_for_email
+
+SCOPE = scope_for_email(os.environ.get("EVAL_EMAIL", ""))
 
 REFUSAL = "could not find this in the document"
 
@@ -21,7 +26,7 @@ def main(label):
     results = []
     for r in rows:
         t0 = time.time()
-        text, hits = answer(r["question"])
+        text, hits = answer(r["question"], SCOPE)
         latency = time.time() - t0
         has_phrase = REFUSAL in text.lower()
         refused = has_phrase and len(text.strip()) < 120

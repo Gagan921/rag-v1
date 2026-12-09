@@ -7,10 +7,11 @@ from datetime import datetime
 from pathlib import Path
 
 from app.retrievers import get_retriever
+from app.security import scope_for_email
 
 K = 5
 MODE = os.getenv("MODE", "dense")
-retrieve, cutoff = get_retriever(MODE)
+retrieve, cutoff = get_retriever(MODE, scope_for_email(os.environ.get("EVAL_EMAIL", "")))
 
 
 def main(label: str):

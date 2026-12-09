@@ -11,3 +11,4 @@ uvicorn[standard]
 sqlalchemy
 psycopg[binary]
 python-multipart
+pyjwt

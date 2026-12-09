@@ -82,7 +82,11 @@ def finish_failed(job_id, doc_id, error, attempt, max_attempts, permanent=False)
 def run_job(job_id, doc_id, path, attempt, max_attempts):
     from app.ingest import ingest_pdf   # imported here: it loads the embedding model
     try:
-        n = ingest_pdf(path, on_status=lambda st: set_doc(doc_id, st))
+        with SessionLocal() as s:
+            d = s.get(Document, doc_id)
+            meta = {"document_id": d.id, "tenant_id": d.tenant_id,
+                    "owner_id": d.owner_id, "visibility": d.visibility}
+        n = ingest_pdf(path, on_status=lambda st: set_doc(doc_id, st), meta=meta)
     except Exception as e:  # noqa: BLE001
         finish_failed(job_id, doc_id, f"{type(e).__name__}: {e}", attempt, max_attempts)
         return

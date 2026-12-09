@@ -26,8 +26,8 @@ def build_context(hits):
     return "\n\n".join(blocks)
 
 
-def answer(question: str):
-    hits = [h for h in search_hybrid(question, top_k=TOP_K) if h.score >= MIN_SCORE]
+def answer(question: str, scope):
+    hits = [h for h in search_hybrid(question, scope, top_k=TOP_K) if h.score >= MIN_SCORE]
     if not hits:
         return "I could not find this in the document.", []
 
@@ -51,10 +51,14 @@ def answer(question: str):
 
 
 if __name__ == "__main__":
+    import os
+
+    from app.security import scope_for_email
+
     if len(sys.argv) < 2:
-        print('Usage: python -m app.generate "your question"')
+        print('Usage: EVAL_EMAIL=you@example.com python -m app.generate "your question"')
         sys.exit(1)
-    text, hits = answer(" ".join(sys.argv[1:]))
+    text, hits = answer(" ".join(sys.argv[1:]), scope_for_email(os.environ.get("EVAL_EMAIL", "")))
     print("\nANSWER\n" + text)
     print("\nSOURCES")
     for i, h in enumerate(hits, start=1):

@@ -8,7 +8,8 @@ from pathlib import Path
 import pdfplumber
 import pymupdf
 from qdrant_client.models import (
-    Distance, FieldCondition, Filter, FilterSelector, MatchValue, PointStruct, VectorParams,
+    Distance, FieldCondition, Filter, FilterSelector, MatchValue, PayloadSchemaType,
+    PointStruct, VectorParams,
 )
 
 from app.config import COLLECTION, VECTOR_SIZE, get_client, get_model
@@ -102,6 +103,10 @@ def ensure_collection():
             COLLECTION,
             vectors_config=VectorParams(size=VECTOR_SIZE, distance=Distance.COSINE),
         )
+        for field in ("tenant_id", "acl_principals", "doc_id"):
+            client.create_payload_index(
+                COLLECTION, field_name=field, field_schema=PayloadSchemaType.KEYWORD
+            )
 
 
 def delete_doc(doc_id: str):
@@ -113,10 +118,19 @@ def delete_doc(doc_id: str):
     )
 
 
-def ingest_pdf(path: str, on_status=None) -> int:
+def ingest_pdf(path: str, on_status=None, meta: dict | None = None) -> int:
+    meta = meta or {}
     status = on_status or (lambda s: None)
     pdf_path = Path(path)
-    doc_id = file_hash(pdf_path)
+    doc_id = meta.get("document_id") or file_hash(pdf_path)   # unique per document, never shared between tenants
+    tenant_id, owner_id = meta.get("tenant_id"), meta.get("owner_id")
+    if not tenant_id or not owner_id:
+        raise ValueError("tenant_id and owner_id are required: refusing to index chunks without an owner")
+    visibility = meta.get("visibility", "private")
+    access = {
+        "tenant_id": tenant_id, "owner_id": owner_id, "visibility": visibility,
+        "acl_principals": [f"t:{tenant_id}"] if visibility == "tenant" else [f"u:{owner_id}"],
+    }
     status("parsing")
     doc = pymupdf.open(pdf_path)
 
@@ -217,7 +231,7 @@ def ingest_pdf(path: str, on_status=None) -> int:
             vector=vec.tolist(),
             payload={"doc_id": doc_id, "filename": pdf_path.name, "page": r["page"],
                      "chunk_index": r["idx"], "chunk_type": r["type"],
-                     "section": r["section"], "text": r["text"]},
+                     "section": r["section"], "text": r["text"], **access},
         )
         for r, vec in zip(records, vectors)
     ]
